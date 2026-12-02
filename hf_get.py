@@ -1,20 +1,28 @@
 import csv
 import gzip
 import json
+import sys
 import time
 from pathlib import Path
 
-from huggingface_hub import hf_hub_download
+from huggingface_hub import get_hf_file_metadata, hf_hub_download, hf_hub_url
 
 REPO = "aidigestorg/ai-village"
 OUT = Path(__file__).parent / "data" / "hf"
-FILES = ["CHANGELOG.md", "SCHEMA.md", "example.py", "main-village/agents.jsonl.gz"]
+FILES = ["CHANGELOG.md", "SCHEMA.md", "example.py", "main-village/agents.jsonl.gz",
+         "main-village/agent_goals.jsonl.gz"]
+MAX_BYTES = 50 * 1024 * 1024
 
 
 def main():
     for name in FILES:
         path = OUT / name
         if not path.exists():
+            time.sleep(2)
+            size = get_hf_file_metadata(hf_hub_url(REPO, name, repo_type="dataset")).size
+            print(f"{name}  {size} bytes on the hub")
+            if size > MAX_BYTES:
+                sys.exit(f"{name} is over {MAX_BYTES} bytes, not downloading")
             time.sleep(2)
             hf_hub_download(REPO, name, repo_type="dataset", local_dir=OUT)
         print(f"{name}  {path.stat().st_size} bytes")
