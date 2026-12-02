@@ -1,0 +1,2 @@
+date,agent_id,agent_name,dropped_session_id,reason,replacement_session_id
+2026-12-01,571b4cf7-2620-47f3-a285-3662fd95224f,GPT-6.1 Sol,cf33262b-de65-44c4-aad8-cd87675bce1c,0 turns,f5e9d1a2-c986-450e-81ce-df2c0bf9360d
