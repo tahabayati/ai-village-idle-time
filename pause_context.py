@@ -5,7 +5,6 @@ import gzip
 import io
 import json
 import random
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -180,8 +179,6 @@ def check():
 
 def main():
     check()
-    if REVIEW.exists() or LABELS.exists():
-        sys.exit("pause_review.md or pause_labels.csv exists, not overwriting hand labels")
     sample = read_csv("sample.csv")
     [overview] = glob.glob(str(RAW / "overview-*.json"))
     goals = json.loads(Path(overview).read_bytes())["goals"]
@@ -197,7 +194,16 @@ def main():
     [expected] = saved[(saved.regime == "late") & (saved.action_type == "pause")]["count"]
     assert len(pool) == expected, (len(pool), expected)
     chosen = pick(pool, N, random.Random(SEED))
-    write_files(chosen, goals, agent_goals)
+    # either file may hold hand labels, and a fresh one must not be paired with an old one
+    found = [p.name for p in (REVIEW, LABELS) if p.exists()]
+    if not found:
+        write_files(chosen, goals, agent_goals)
+    else:
+        print(f"\nnot writing either file, found: {', '.join(found)}")
+    if LABELS.exists():
+        ids = [r["turn_id"] for r in read_csv(LABELS.name)]
+        same = ids == [p["turn"]["id"] for p in chosen]
+        print(f"turn_ids in {LABELS.name} match this selection: {'yes' if same else 'NO'}")
 
     c = pd.DataFrame(chosen)
     print(f"\npicked {len(c)} of {len(pool)} pauses, {c.session_id.nunique()} sessions, "
