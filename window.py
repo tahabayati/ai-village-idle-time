@@ -7,7 +7,6 @@ import json
 import random
 import re
 import sys
-from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -28,11 +27,14 @@ DATES = {
 PERIODS = ["before", "during", "after", "after_newgoal"]
 MAIN = ["before", "during", "after"]
 CHANGE_DATES = ["2026-10-20", "2026-11-05"]
-WAIT_RULES = ["sleep_first", "timeout_first", "sleep_loop", "wait_action", "screenshot_run"]
+WAIT_RULES = ["sleep_first", "sleep_loop", "wait_action", "screenshot_run"]
 SHARES = ["pause", "substitute", "waiting"]
 LOOK_WORDS = {"cat", "ls", "grep", "head", "tail"}
-REVIEW = ROOT / "data" / "substitute_check.md"
+CHECK1 = ROOT / "data" / "substitute_check.md"
+CHECK2 = ROOT / "data" / "substitute_check2.md"
+CHECK2_SEED = 43
 N_CHECK = 20
+MIN_SLEEP = 10
 RESAMPLES = 1000
 GIT = r"\bgit\s+(?:-[Cc]\s+\S+\s+|--no-pager\s+)*"
 QUOTED = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*\"""")
@@ -52,13 +54,13 @@ def code_of(command):
 
 
 def shell_only(command):
-    # drop heredoc bodies and blunt quoted text, so a ">" in either is not a redirect
+    # blank heredoc bodies and blunt quoted text, so a ">" in either is not a redirect.
+    # everything keeps its length, so offsets match the input
     lines, end = [], None
-    for line in command.replace("\\\n", " ").split("\n"):
-        if end:
+    for line in command.replace("\\\n", "  ").split("\n"):
+        if end or line.lstrip().startswith("#"):
             end = None if line.strip() == end else end
-            continue
-        if line.lstrip().startswith("#"):
+            lines.append(" " * len(line))
             continue
         lines.append(line)
         if m := re.search(r"(?<!<)<<-?\s*['\"]?([A-Za-z_]\w*)", line):
@@ -94,26 +96,26 @@ def effect(kind, command):
     return "unclassified"
 
 
-def sleep_in_loop(command):
+def loop_sleep(command):
+    # offset of the first sleep inside a closed do ... done body, else None
     shell = shell_only(command)
     if not re.search(r"\b(?:for|while|until)\b", shell):
-        return False
-    depth = 0
-    for token in re.findall(r"\bdo\b|\bdone\b|\bsleep ", shell):
-        if token == "do":
-            depth += 1
-        elif token == "done":
-            depth -= 1
-        elif depth > 0:
-            return True
-    return False
+        return None
+    bodies = []
+    for token in re.finditer(r"\bdo\b|\bdone\b|\bsleep ", shell):
+        if token[0] == "do":
+            bodies.append(None)
+        elif token[0] == "done":
+            if bodies and (found := bodies.pop()) is not None:
+                return found
+        elif bodies and bodies[-1] is None:
+            bodies[-1] = token.start()
+    return None
 
 
-def after_timeout(command):
-    for word in code_of(command).split()[1:]:
-        if not word.startswith("-") and not re.fullmatch(r"[\d.]+[smhd]?", word):
-            return inv.first_word(word)[0][:30]
-    return "(none)"
+def leading_sleep(command):
+    m = re.match(r"sleep[ \t]+(\d+(?:\.\d+)?)([smhd]?)(?=$|[\s;&|)])", code_of(command).lstrip())
+    return float(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]] if m else None
 
 
 def screenshot_runs(kinds, length=3):
@@ -130,13 +132,11 @@ def features(actions, messages):
     kinds = [inv.action_type(a) for a in actions]
     for a, kind, msg, run in zip(actions, kinds, messages, screenshot_runs(kinds)):
         command = a["command"] if kind == "command" else None
-        word = inv.first_word(command)[0] if command else None
         rows.append({
-            "sleep_first": word == "sleep", "timeout_first": word == "timeout",
-            "sleep_loop": bool(command) and sleep_in_loop(command),
+            "sleep_first": bool(command) and (leading_sleep(command) or 0) >= MIN_SLEEP,
+            "sleep_loop": bool(command) and loop_sleep(command) is not None,
             "wait_action": kind == "wait", "screenshot_run": run,
             "effect": effect(kind, command),
-            "timeout_wraps": after_timeout(command) if word == "timeout" else None,
             "empty_talk": kind == "talk" and not ((msg or {}).get("message") or "").strip(),
         })
     return rows
@@ -240,7 +240,6 @@ def rule_counts(df):
     sleeps = df[df.sleep_first | df.sleep_loop]
     print("median gap of sleep_first or sleep_loop turns, s:",
           sleeps.groupby("period").gap.median().round(1).to_dict())
-    print("word after timeout:", Counter(df.timeout_wraps.dropna()).most_common(15))
     print("\nturns per effect class")
     print(df.groupby(["effect", "period"]).size().unstack(fill_value=0)[PERIODS].to_string())
 
@@ -366,36 +365,72 @@ def pick_checks(df, n, rng):
     return chosen
 
 
-def shown(action):
+def shown(action, in_loop):
     if not action.get("command"):
         return json.dumps(action)[:200], None
     code = inv.skip_comments(action["command"])
-    i = code.find("sleep ")
-    return code[:200], code[max(0, i - 100):i + 100] if i >= 0 else None
+    i = loop_sleep(code) if in_loop else None
+    return code[:200], None if i is None else code[max(0, i - 100):i + 100]
 
 
 def write_checks(df):
-    if REVIEW.exists():
-        print(f"\nnot writing {REVIEW.name}, it exists")
+    if CHECK2.exists():
+        print(f"\nnot writing {CHECK2.name}, it exists")
         return
-    chosen = pick_checks(df, N_CHECK, random.Random(SEED))
-    out = ["# substitute check\n"]
+    seen = set(marks(CHECK1).turn_id)
+    fresh = df[~df.turn_id.isin(seen)]
+    chosen = pick_checks(fresh, N_CHECK, random.Random(CHECK2_SEED))
+    out = ["# substitute check 2\n"]
     for number, (i, rule) in enumerate(chosen.items(), 1):
         r = df.loc[i]
-        head, around = shown(r.action)
+        head, around = shown(r.action, r.sleep_loop)
         gap = "none (last turn)" if pd.isna(r.gap) else f"{r.gap:.1f}"
         out.append(f"## {number}. {r.turn_id}\n\n- session_id: {r.session}\n- date: {r.date} ({r.period})\n"
                    f"- model: {r.model}\n- rule: {rule}\n"
                    f"- all rules matched: {', '.join(x for x in WAIT_RULES if r[x])}\n- measured gap: {gap}\n")
         out.append(f"command or action:\n~~~~~~\n{head}\n~~~~~~\n")
-        if r.sleep_loop and around:
+        if around:
             out.append(f"around the sleep:\n~~~~~~\n{around}\n~~~~~~\n")
         out.append("ok/not: \n")
-    with REVIEW.open("x") as f:
+    with CHECK2.open("x") as f:
         f.write("\n".join(out))
-    print(f"\nwrote data/{REVIEW.name}, {len(chosen)} entries")
+    print(f"\nwrote data/{CHECK2.name}, {len(chosen)} entries, {len(seen)} earlier turns excluded")
     picked = pd.DataFrame({"rule": list(chosen.values()), "period": df.period[list(chosen)].to_list()})
     print(picked.value_counts().sort_index().unstack(fill_value=0).to_string())
+
+
+def marks(path):
+    rows = []
+    for part in re.split(r"(?m)^## \d+\. ", path.read_text())[1:]:
+        field = dict(re.findall(r"(?m)^- ([a-z ]+): (.*)$", part))
+        mark = re.search(r"(?m)^ok/not:[ \t]*(\w*)", part)[1].lower()
+        assert mark in ("ok", "not", ""), mark
+        rows.append({"turn_id": part.split()[0], "drawn": field["rule"],
+                     "matched": field["all rules matched"].split(", "), "mark": mark})
+    return pd.DataFrame(rows)
+
+
+def precision(df, path):
+    m = marks(path)
+    m = m[m.mark != ""]
+    if m.empty:
+        print(f"\n{path.name}: not marked yet")
+        return
+    flags = df.set_index("turn_id")
+    now = {t: [r for r in WAIT_RULES if flags.at[t, r]] for t in m.turn_id}
+    print(f"\nprecision on {path.name}, ok / marked entries")
+    print("rule            file: drawn  file: any match  current: drawn  current: any match")
+    rules = sorted({r for x in m.matched for r in x} | {r for x in now.values() for r in x})
+    for rule in [*rules, "any rule"]:
+        any_rule = rule == "any rule"
+        cells = []
+        for picked in [any_rule or m.drawn == rule,
+                       m.matched.map(lambda x: any_rule or rule in x),
+                       m.turn_id.map(lambda t: rule in now[t] or (any_rule and bool(now[t]))) & (any_rule | (m.drawn == rule)),
+                       m.turn_id.map(lambda t: rule in now[t] or (any_rule and bool(now[t])))]:
+            x = m if picked is True else m[picked]
+            cells.append(f"{(x.mark == 'ok').sum()}/{len(x)}")
+        print(f"{rule:14}  {cells[0]:>11}  {cells[1]:>15}  {cells[2]:>14}  {cells[3]:>18}")
 
 
 def changed_goal(table, d, roster):
@@ -463,8 +498,17 @@ def check():
         assert not writes(no), no
     assert looks("curl -s https://x | cut -d, -f1") and looks("# hm\ncd /a && git status")
     assert not looks("curl -sd a=1 https://x") and not looks('curl -X "POST" https://x')
-    assert sleep_in_loop("until curl x; do sleep 5; done") and not sleep_in_loop("for a in b; do x; done; sleep 1")
-    assert after_timeout("timeout -k 5 60s python3 x.py") == "python3"
+    assert loop_sleep("until curl x; do sleep 5; done") is not None
+    assert loop_sleep("for i in 1 2; do\n  sleep 30\ndone") is not None
+    assert loop_sleep("sleep 2\nfor a in b; do x; done") is None
+    assert loop_sleep("for a in b; do x; done; sleep 1") is None
+    assert loop_sleep("for a in b; do sleep 1") is None
+    both = "sleep 2\n# c\nfor a in b; do x; sleep 3; done"
+    assert both[loop_sleep(both):].startswith("sleep 3")
+    assert leading_sleep("sleep 10") == 10 and leading_sleep("# w\ncd /a && sleep 30; ls") == 30
+    assert leading_sleep("sleep 9.5") == 9.5 and leading_sleep("sleep 2 && curl x") == 2
+    assert leading_sleep("sleep 2m") == 120 and leading_sleep("sleep $X") is None
+    assert [features([{"command": f"sleep {n}"}], [None])[0]["sleep_first"] for n in (9.5, 10)] == [False, True]
     one = pd.DataFrame([[1.0, 0.0, 1.0, 2.0, 2.0, 2.0]],
                        columns=pd.MultiIndex.from_product([["num", "den"], MAIN]))
     got = resample(one[[("num", p) for p in MAIN] + [("den", p) for p in MAIN]], random.Random(1), 3)
@@ -509,7 +553,9 @@ def main():
     # appended last so the earlier rows keep their order
     rows += empty_talk(df, d, roster)
     rows += diffs
+    precision(df, CHECK1)
     write_checks(df)
+    precision(df, CHECK2)
     pd.DataFrame(rows).to_csv(ROOT / "window_compare.csv", index=False, quoting=csv.QUOTE_MINIMAL)
     print(f"\nwrote window_compare.csv, {len(rows)} rows")
 
