@@ -88,8 +88,9 @@ def timed_rows(turns):
     return rows
 
 
-def load():
-    sample = pd.read_csv(ROOT / "sample.csv")
+def load(sample=None):
+    if sample is None:
+        sample = pd.read_csv(ROOT / "sample.csv")
     agents = pd.read_csv(ROOT / "agents.csv", keep_default_na=False).set_index("id")
     rows, firsts = [], Counter()
     for s in sample.itertuples():
