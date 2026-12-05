@@ -11,6 +11,7 @@ import pandas as pd
 
 ROOT = Path(__file__).parent
 TURNS = ROOT / "data" / "raw" / "turns"
+SESSIONS = ROOT / "data" / "raw" / "sessions"
 SPLIT = "2026-03-24"
 SCAFFOLD = {"mouse_move", "screenshot"}
 CAP = 1800
@@ -88,11 +89,36 @@ def timed_rows(turns):
     return rows
 
 
+def weights(sample):
+    # sessions the agent ran that day per session we sampled from it
+    picked = sample.groupby(["date", "agent_id"]).size()
+    ran = {d: Counter(s["agentId"] for s in json.loads((SESSIONS / f"{d}.json").read_bytes())["sessions"])
+           for d in sample.date.unique()}
+    return {s.session_id: ran[s.date][s.agent_id] / picked[s.date, s.agent_id] for s in sample.itertuples()}
+
+
+def by_agent(g, mask):
+    t = g.duration * g.weight
+    return t.where(mask[g.index], 0).groupby(g.agent_id).sum() / t.groupby(g.agent_id).sum()
+
+
+def estimates(g, mask):
+    t = g.duration * g.weight
+    agents = by_agent(g, mask)
+    return {"pooled": g.duration[mask[g.index]].sum() / g.duration.sum(),
+            "weighted": t[mask[g.index]].sum() / t.sum(),
+            "agent_mean": agents.mean(), "agent_median": agents.median(), "n_agents": len(agents)}
+
+
+def thin_agents(g, hours=0.1):
+    return int((g.groupby("agent_id").duration.sum() < hours * 3600).sum())
+
+
 def load(sample=None):
     if sample is None:
         sample = pd.read_csv(ROOT / "sample.csv")
     agents = pd.read_csv(ROOT / "agents.csv", keep_default_na=False).set_index("id")
-    rows, firsts = [], Counter()
+    rows, firsts, weight = [], Counter(), weights(sample)
     for s in sample.itertuples():
         if agents.flag[s.agent_id] == "claude-code":
             print(f"skipped claude-code session: {s.date} {s.agent_name} {s.session_id}")
@@ -105,7 +131,8 @@ def load(sample=None):
         regime = "early" if s.date < SPLIT else "late"
         model = agents.model[s.agent_id]
         for r in timed_rows(turns):
-            rows.append(r | {"regime": regime, "model": model, "session": s.session_id})
+            rows.append(r | {"regime": regime, "model": model, "session": s.session_id,
+                             "date": s.date, "agent_id": s.agent_id, "weight": weight[s.session_id]})
     print("\nfirst turns")
     for (kind, what), n in sorted(firsts.items(), key=lambda x: (x[0][1], -x[1])):
         print(f"  {what:7} {kind:26} {n}")
@@ -167,33 +194,54 @@ def durations(df, matched):
 
 def time_shares(df):
     d = df.dropna(subset=["duration"])
-    t = d.groupby(["regime", "action_type"]).duration.sum()
-    share = t / t.groupby("regime").transform("sum")
-    print("\ntime share by regime")
-    wide = share.unstack("regime").fillna(0).sort_values("late", ascending=False)
-    print(wide.to_string(float_format=lambda x: f"{x:.3f}"))
-    print((d.groupby("regime").duration.sum() / 3600).round(1).to_string())
+    rows = {(regime, kind): estimates(g, g.action_type == kind)
+            for regime, g in d.groupby("regime") for kind in g.action_type.unique()}
+    t = pd.DataFrame.from_dict(rows, orient="index")
+    for regime, g in d.groupby("regime"):
+        print(f"\ntime share, {regime}: {g.agent_id.nunique()} agents ({thin_agents(g)} under 0.1 h), "
+              f"{g.duration.sum() / 3600:.1f} h measured")
+        cols = ["weighted", "pooled", "agent_mean", "agent_median"]
+        print(t.loc[regime, cols].sort_values("weighted", ascending=False).to_string(float_format=lambda x: f"{x:.3f}"))
+    pause_by_date(d)
 
     late = d[d.regime == "late"]
-    big = share["late"][share["late"] >= 0.01].sort_values(ascending=False).index
+    share = t.loc["late", "weighted"]
+    big = share[share >= 0.01].sort_values(ascending=False).index
     kind = late.action_type.where(late.action_type.isin(big), "other")
-    m = late.groupby(["model", kind]).duration.sum().unstack(fill_value=0)
+    m = (late.duration * late.weight).groupby([late.model, kind]).sum().unstack(fill_value=0)
     m = m.div(m.sum(axis=1), axis=0)[[*big, "other"]]
     m = m.rename(columns={"send_message_back_to_chat": "send_msg",
                           "get_pixel_coords_of_element": "get_coords"})
     m.insert(0, "sessions", late.groupby("model").session.nunique())
     m.insert(1, "hours", late.groupby("model").duration.sum() / 3600)
     m.insert(2, "few", m.sessions.le(3).map({True: "*", False: ""}))
-    print("\ntime share by model, late (* = 3 sessions or fewer)")
+    pooled = late.duration.where(late.action_type == "pause", 0).groupby(late.model).sum()
+    m["pause_pooled"] = pooled / late.groupby("model").duration.sum()
+    print("\ntime share by model, late, session weighted (* = 3 sessions or fewer)")
     print(m.sort_values("pause", ascending=False).to_string(float_format=lambda x: f"{x:.2f}"))
-    return share
+    return t
 
 
-def inventory(df, time_share):
+def pause_by_date(d):
+    late = d[d.regime == "late"]
+    pause = late.action_type == "pause"
+    print("\nlate pause time share")
+    print("date        weighted  pooled  agent mean  agent median  agents  under 0.1h")
+    for label, g in [*late.groupby("date"), ("all late", late)]:
+        e = estimates(g, pause)
+        print(f"{label:10}  {e['weighted']:8.1%}  {e['pooled']:6.1%}  {e['agent_mean']:10.1%}  "
+              f"{e['agent_median']:12.1%}  {e['n_agents']:6}  {thin_agents(g):10}")
+
+
+def inventory(df, estimate):
     out = df.groupby(["action_type", "regime"]).size().rename("count").reset_index()
     out["share"] = (out["count"] / out.groupby("regime")["count"].transform("sum")).round(4)
     key = pd.MultiIndex.from_frame(out[["regime", "action_type"]])
-    out["time_share"] = time_share.reindex(key).fillna(0).round(4).to_numpy()
+    e = estimate.reindex(key)
+    for column, name in [("time_share", "pooled"), ("time_share_weighted", "weighted"),
+                         ("time_share_agent_mean", "agent_mean"), ("time_share_agent_median", "agent_median")]:
+        out[column] = e[name].fillna(0).round(4).to_numpy()
+    out["n_agents"] = out.regime.map(estimate.n_agents.groupby(level=0).first())
     out.to_csv(ROOT / "inventory.csv", index=False)
     wide = out.pivot(index="action_type", columns="regime", values=["count", "share"]).fillna(0)
     wide = wide.sort_values(("count", "late"), ascending=False)
@@ -246,8 +294,15 @@ def check():
     assert d.duration.fillna(-1).tolist() == [3, CAP, -1]
 
 
+def check_weights():
+    d = pd.DataFrame({"agent_id": ["a", "a", "b"], "duration": [10.0, 10.0, 20.0], "weight": [3.0, 1.0, 1.0]})
+    e = estimates(d, pd.Series([True, False, False]))
+    assert (e["pooled"], e["weighted"], e["agent_mean"], e["n_agents"]) == (0.25, 0.5, 0.375, 2)
+
+
 def main():
     check()
+    check_weights()
     df = load()
     print(f"\nsessions {df.session.nunique()}  turns {len(df)}")
     df = durations(df, pause_check(df))

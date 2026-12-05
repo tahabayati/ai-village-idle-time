@@ -31,6 +31,9 @@ CHANGE_DATES = ["2026-10-20", "2026-11-05"]
 WAIT_RULES = ["sleep_first", "timeout_first", "sleep_loop", "wait_action", "screenshot_run"]
 SHARES = ["pause", "substitute", "waiting"]
 LOOK_WORDS = {"cat", "ls", "grep", "head", "tail"}
+REVIEW = ROOT / "data" / "substitute_check.md"
+N_CHECK = 20
+RESAMPLES = 1000
 GIT = r"\bgit\s+(?:-[Cc]\s+\S+\s+|--no-pager\s+)*"
 QUOTED = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*\"""")
 REDIRECT = re.compile(r"(?<![-=<>])>>?(?![>&=])\s*([^\s;&|<>()]+)")
@@ -181,14 +184,17 @@ def measured(table):
     for r in empty.itertuples():
         print(f"  {r.date}  {r.agent_name}  {r.session_id}")
     df = inv.load(table[table.n_turns > 0])
-    extra = []
+    extra, ids, actions = [], [], []
     for session, g in df.groupby("session", sort=False):
         turns = json.loads((inv.TURNS / f"{session}.json").read_bytes())["turns"]
         turns.sort(key=lambda t: t["createdAt"])
         kept = turns[-len(g):]
         extra += features([t["agentAction"] for t in kept], [t["agentMessage"] for t in kept])
+        ids += [t["id"] for t in kept]
+        actions += [t["agentAction"] for t in kept]
     assert len(extra) == len(df)
     df = pd.concat([df.reset_index(drop=True), pd.DataFrame(extra)], axis=1)
+    df["turn_id"], df["action"] = ids, actions
     info = table.set_index("session_id")
     for column in ["date", "period", "agent_id", "agent_name"]:
         df[column] = df.session.map(info[column])
@@ -239,22 +245,133 @@ def rule_counts(df):
     print(df.groupby(["effect", "period"]).size().unstack(fill_value=0)[PERIODS].to_string())
 
 
+def row(period, metric, g, mask):
+    e = inv.estimates(g, mask)
+    return {"period": period, "metric": metric, "value": round(e["pooled"], 4),
+            "n_sessions": g.session.nunique(), "hours": round(g.duration.sum() / 3600, 2),
+            "value_weighted": round(e["weighted"], 4), "agent_mean": round(e["agent_mean"], 4),
+            "agent_median": round(e["agent_median"], 4), "n_agents": e["n_agents"]}
+
+
 def period_metrics(d):
     rows = []
-
-    def add(period, g, metric, mask):
-        rows.append({"period": period, "metric": metric, "value": round(share(g, mask), 4),
-                     "n_sessions": g.session.nunique(), "hours": round(g.duration.sum() / 3600, 2)})
-
     for period in PERIODS:
         g = d[d.period == period]
         for kind in sorted(d.action_type.unique()):
-            add(period, g, f"time_share:{kind}", d.action_type == kind)
+            rows.append(row(period, f"time_share:{kind}", g, d.action_type == kind))
         for name in [*WAIT_RULES, *SHARES]:
-            add(period, g, f"{name}_share", d[name])
+            rows.append(row(period, f"{name}_share", g, d[name]))
         for name in ["change", "look", "unclassified"]:
-            add(period, g, f"{name}_share", d.effect == name)
+            rows.append(row(period, f"{name}_share", g, d.effect == name))
     return rows
+
+
+def empty_talk(df, d, roster):
+    rows = [row(p, "empty_talk_share", d[d.period == p], d.empty_talk) for p in PERIODS]
+    print("\nempty talk by period (not part of the substitute total)")
+    print("period          turns  weighted  pooled  agent mean  agent median")
+    for r in rows:
+        turns = df[df.period == r["period"]].empty_talk.sum()
+        print(f"{r['period']:14}  {turns:5}  {r['value_weighted']:8.1%}  {r['value']:6.1%}  "
+              f"{r['agent_mean']:10.1%}  {r['agent_median']:12.1%}")
+    print("\nempty talk by date, claude vs other: empty turns / all turns")
+    claude = df.agent_name.str.contains("Claude|Opus")
+    for date, g in df.groupby("date"):
+        cells = [f"{name} {x.empty_talk.sum():4}/{len(x):4} ({x.empty_talk.mean():.1%})"
+                 for name, x in [("claude", g[claude[g.index]]), ("other", g[~claude[g.index]])]]
+        print(f"{date}  {DATES[date]:14}  {cells[0]:28}  {cells[1]}")
+    print("\nempty talk per fixed-roster agent: turns, weighted time share")
+    print(f"{'agent':24}{'before':>16}{'during':>16}")
+    for name, a in df[df.agent_id.isin(roster)].groupby("agent_name"):
+        cells = []
+        for period in ["before", "during"]:
+            g = a[a.period == period]
+            t = g[g.duration.notna()]
+            cells.append(f"{g.empty_talk.sum():4} {inv.estimates(t, d.empty_talk)['weighted']:7.1%}")
+        print(f"{name[:24]:24}{cells[0]:>16}{cells[1]:>16}")
+    return rows
+
+
+def resample(parts, rng, n=RESAMPLES):
+    # parts: one row per agent, weighted waiting time and weighted total time per period
+    draws = []
+    for _ in range(n):
+        s = parts.iloc[[int(rng.random() * len(parts)) for _ in range(len(parts))]].sum()
+        draws.append({p: s["num", p] / s["den", p] for p in MAIN})
+    return pd.DataFrame(draws)
+
+
+def bootstrap(d, roster, rows):
+    g = d[d.agent_id.isin(roster) & d.period.isin(MAIN)]
+    t = g.duration * g.weight
+    parts = pd.DataFrame({"num": t.where(g.waiting, 0), "den": t}).groupby([g.agent_id, g.period]).sum().unstack()
+    total = parts.sum()
+    point = {p: total["num", p] / total["den", p] for p in MAIN}
+    draws = resample(parts.sort_index(), random.Random(SEED))
+    print(f"\nbootstrap over {len(parts)} agents, {RESAMPLES} resamples, session-weighted waiting share")
+    for a, b in [("before", "during"), ("during", "after")]:
+        print(f"{a} vs {b}")
+        for label, value, x in [(a, point[a], draws[a]), (b, point[b], draws[b]),
+                                (f"{b} - {a}", point[b] - point[a], draws[b] - draws[a])]:
+            low, high = x.quantile([0.025, 0.975])
+            print(f"  {label:16} {value:7.1%}   95% [{low:.1%}, {high:.1%}]")
+    print(f"resamples with during lower than before: {(draws.during < draws.before).sum()} of {RESAMPLES}")
+    print(f"resamples with during lower than after: {(draws.during < draws.after).sum()} of {RESAMPLES}")
+    for r in rows:
+        if r["metric"] == "roster:waiting_share" and r["period"] in MAIN:
+            low, high = draws[r["period"]].quantile([0.025, 0.975])
+            r |= {"ci_low": round(low, 4), "ci_high": round(high, 4)}
+
+
+def pick_checks(df, n, rng):
+    def draw(items):
+        return items.pop(int(rng.random() * len(items)))
+
+    cells = [(rule, p) for rule in WAIT_RULES for p in PERIODS]
+    pools = {c: list(df.index[df[c[0]] & (df.period == c[1])]) for c in cells}
+    cells = [c for c in cells if pools[c]]
+    order = [draw(cells) for _ in range(len(cells))]
+    chosen = {}
+    while len(chosen) < n and any(pools.values()):
+        for cell in order:
+            while pools[cell] and len(chosen) < n:
+                i = draw(pools[cell])
+                if i not in chosen:
+                    chosen[i] = cell[0]
+                    break
+    return chosen
+
+
+def shown(action):
+    if not action.get("command"):
+        return json.dumps(action)[:200], None
+    code = inv.skip_comments(action["command"])
+    i = code.find("sleep ")
+    return code[:200], code[max(0, i - 100):i + 100] if i >= 0 else None
+
+
+def write_checks(df):
+    if REVIEW.exists():
+        print(f"\nnot writing {REVIEW.name}, it exists")
+        return
+    chosen = pick_checks(df, N_CHECK, random.Random(SEED))
+    out = ["# substitute check\n"]
+    for number, (i, rule) in enumerate(chosen.items(), 1):
+        r = df.loc[i]
+        head, around = shown(r.action)
+        gap = "none (last turn)" if pd.isna(r.gap) else f"{r.gap:.1f}"
+        out.append(f"## {number}. {r.turn_id}\n\n- session_id: {r.session}\n- date: {r.date} ({r.period})\n"
+                   f"- model: {r.model}\n- rule: {rule}\n"
+                   f"- all rules matched: {', '.join(x for x in WAIT_RULES if r[x])}\n- measured gap: {gap}\n")
+        out.append(f"command or action:\n~~~~~~\n{head}\n~~~~~~\n")
+        if r.sleep_loop and around:
+            out.append(f"around the sleep:\n~~~~~~\n{around}\n~~~~~~\n")
+        out.append("ok/not: \n")
+    with REVIEW.open("x") as f:
+        f.write("\n".join(out))
+    print(f"\nwrote data/{REVIEW.name}, {len(chosen)} entries")
+    picked = pd.DataFrame({"rule": list(chosen.values()), "period": df.period[list(chosen)].to_list()})
+    print(picked.value_counts().sort_index().unstack(fill_value=0).to_string())
 
 
 def changed_goal(table, d, roster):
@@ -281,23 +398,24 @@ def fixed_roster(table, d):
     print("assigned goal changed between before and during:", sorted(names[a] for a in changed))
     rows = []
     for label, group in [("roster", roster), ("roster_unchanged_goal", roster - changed)]:
-        print(f"\n{label} ({len(group)} agents), time pooled")
-        print("period          pause  substitute  waiting  sessions  hours")
+        print(f"\n{label} ({len(group)} agents): pause / substitute / waiting")
+        print(f"{'period':14}  {'weighted':>20}  {'pooled':>20}  {'agent mean':>20}  {'agent median':>20}"
+              "  sessions  hours  under 0.1h")
         for period in PERIODS:
             g = d[(d.period == period) & d.agent_id.isin(group)]
-            values = {n: share(g, d[n]) for n in SHARES}
-            sessions, hours = g.session.nunique(), g.duration.sum() / 3600
-            print(f"{period:14}  {values['pause']:5.1%}  {values['substitute']:10.1%}  "
-                  f"{values['waiting']:7.1%}  {sessions:8}  {hours:5.1f}")
-            rows += [{"period": period, "metric": f"{label}:{n}_share", "value": round(v, 4),
-                      "n_sessions": sessions, "hours": round(hours, 2)} for n, v in values.items()]
+            new = [row(period, f"{label}:{n}_share", g, d[n]) for n in SHARES]
+            cells = ["/".join(f"{r[k]:.1%}" for r in new)
+                     for k in ["value_weighted", "value", "agent_mean", "agent_median"]]
+            print(f"{period:14}  " + "  ".join(f"{c:>20}" for c in cells)
+                  + f"  {new[0]['n_sessions']:8}  {new[0]['hours']:5.1f}  {inv.thin_agents(g):10}")
+            rows += new
     per_agent(d[d.agent_id.isin(roster)], changed)
-    return rows
+    return roster, rows
 
 
 def per_agent(d, changed):
-    print("\nper agent (* = assigned goal changed): pause/substitute/waiting %, sessions, hours")
-    print(f"{'agent':28}" + "".join(f"{p:>26}" for p in PERIODS))
+    print("\nper agent (* = assigned goal changed): weighted pause/substitute/waiting % (pooled waiting), sessions, hours")
+    print(f"{'agent':28}" + "".join(f"{p:>30}" for p in PERIODS))
     for name, a in d.groupby("agent_name"):
         mark = "*" if a.agent_id.iloc[0] in changed else ""
         cells = []
@@ -306,9 +424,10 @@ def per_agent(d, changed):
             if g.empty:
                 cells.append("-")
                 continue
-            v = "/".join(f"{share(g, d[n]) * 100:.0f}" for n in SHARES)
-            cells.append(f"{v} {g.session.nunique()}s {g.duration.sum() / 3600:.2f}h")
-        print(f"{(name + mark)[:28]:28}" + "".join(f"{c:>26}" for c in cells))
+            e = [inv.estimates(g, d[n]) for n in SHARES]
+            v = "/".join(f"{x['weighted'] * 100:.0f}" for x in e)
+            cells.append(f"{v} ({e[2]['pooled'] * 100:.0f}) {g.session.nunique()}s {g.duration.sum() / 3600:.2f}h")
+        print(f"{(name + mark)[:28]:28}" + "".join(f"{c:>30}" for c in cells))
 
 
 def check():
@@ -322,6 +441,12 @@ def check():
     assert not looks("curl -sd a=1 https://x") and not looks('curl -X "POST" https://x')
     assert sleep_in_loop("until curl x; do sleep 5; done") and not sleep_in_loop("for a in b; do x; done; sleep 1")
     assert after_timeout("timeout -k 5 60s python3 x.py") == "python3"
+    one = pd.DataFrame([[1.0, 0.0, 1.0, 2.0, 2.0, 2.0]],
+                       columns=pd.MultiIndex.from_product([["num", "den"], MAIN]))
+    got = resample(one[[("num", p) for p in MAIN] + [("den", p) for p in MAIN]], random.Random(1), 3)
+    assert got.before.tolist() == [0.5] * 3 and got.during.tolist() == [0.0] * 3
+    df = pd.DataFrame({r: [True] * 8 for r in WAIT_RULES} | {"period": PERIODS * 2})
+    assert len(pick_checks(df, 20, random.Random(1))) == 8
     s = "screenshot"
     assert screenshot_runs([s, s, "talk", s, s, s]) == [False, False, False, True, True, True]
 
@@ -348,11 +473,18 @@ def main():
     d = df[df.duration.notna()]
     rows = period_metrics(d)
     out = pd.DataFrame(rows)
-    print("\ntime share by period")
-    wide = out.pivot(index="metric", columns="period", values="value")[PERIODS]
-    print(wide.sort_values("during", ascending=False).to_string(float_format=lambda x: f"{x:.3f}"))
+    for column, label in [("value_weighted", "session weighted"), ("value", "time pooled"),
+                          ("agent_mean", "agent mean"), ("agent_median", "agent median")]:
+        print(f"\ntime share by period, {label}")
+        wide = out.pivot(index="metric", columns="period", values=column)[PERIODS]
+        print(wide.sort_values("during", ascending=False).to_string(float_format=lambda x: f"{x:.3f}"))
     print(out.drop_duplicates("period")[["period", "n_sessions", "hours"]].to_string(index=False))
-    rows += fixed_roster(table, d)
+    roster, roster_rows = fixed_roster(table, d)
+    rows += roster_rows
+    bootstrap(d, roster, rows)
+    # appended last so the earlier rows keep their order
+    rows += empty_talk(df, d, roster)
+    write_checks(df)
     pd.DataFrame(rows).to_csv(ROOT / "window_compare.csv", index=False, quoting=csv.QUOTE_MINIMAL)
     print(f"\nwrote window_compare.csv, {len(rows)} rows")
 
