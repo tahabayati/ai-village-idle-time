@@ -18,9 +18,19 @@ def n_turns(session):
     return len(json.loads(turns_path(session).read_bytes())["turns"])
 
 
+def fetch_turns(session_id):
+    session = {"id": session_id}
+    get(f"{API}/computer-use-sessions/{session_id}/turns", turns_path(session), f"turns {session_id}")
+
+
 def main():
     if OUT.exists():
-        sys.exit("replacements.csv exists, not overwriting the log")
+        with OUT.open(newline="") as f:
+            logged = [r["replacement_session_id"] for r in csv.DictReader(f)]
+        for session_id in logged:
+            fetch_turns(session_id)
+        print(f"replacements.csv exists, kept it, turns cached for {len(logged)} replacement")
+        return
     with (ROOT / "agents.csv").open(newline="") as f:
         [agent_id] = [r["id"] for r in csv.DictReader(f) if r["name"] == AGENT]
     pool = [s for s in fetch_sessions(DATE) if s["agentId"] == agent_id]
@@ -28,7 +38,7 @@ def main():
     [dropped] = [s for s in pool if turns_path(s).exists() and n_turns(s) == 0]
     pool.remove(dropped)
     new = pool[int(random.Random(SEED).random() * len(pool))]
-    get(f"{API}/computer-use-sessions/{new['id']}/turns", turns_path(new), f"turns {new['id']}")
+    fetch_turns(new["id"])
     if n_turns(new) == 0:
         sys.exit(f"replacement {new['id']} is also empty, nothing logged")
     with OUT.open("w", newline="") as f:

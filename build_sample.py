@@ -3,7 +3,7 @@ import json
 import random
 from pathlib import Path
 
-from fetch import N_DATES, SEED, sample, spread, turns_path
+from fetch import SEED, main_dates, sample, turns_path
 from probe import RAW
 
 ROOT = Path(__file__).parent
@@ -23,7 +23,7 @@ def load(path):
 def main():
     names = {r["id"]: r["name"] for r in read_csv("agents.csv")}
     swaps = {r["dropped_session_id"]: r["replacement_session_id"] for r in read_csv("replacements.csv")}
-    dates = spread(sorted(load(RAW / "active-dates.json")["dates"]), N_DATES)
+    dates = main_dates(load(RAW / "active-dates.json")["dates"])
     rng = random.Random(SEED)
     rows, used = [], set()
     for d in dates:

@@ -8,6 +8,7 @@ from pathlib import Path
 from huggingface_hub import get_hf_file_metadata, hf_hub_download, hf_hub_url
 
 REPO = "aidigestorg/ai-village"
+REVISION = "fbeb141ec00fad921e4cdd534e76513ca1759897"
 OUT = Path(__file__).parent / "data" / "hf"
 FILES = ["CHANGELOG.md", "SCHEMA.md", "example.py", "main-village/agents.jsonl.gz",
          "main-village/agent_goals.jsonl.gz"]
@@ -19,12 +20,12 @@ def main():
         path = OUT / name
         if not path.exists():
             time.sleep(2)
-            size = get_hf_file_metadata(hf_hub_url(REPO, name, repo_type="dataset")).size
+            size = get_hf_file_metadata(hf_hub_url(REPO, name, repo_type="dataset", revision=REVISION)).size
             print(f"{name}  {size} bytes on the hub")
             if size > MAX_BYTES:
                 sys.exit(f"{name} is over {MAX_BYTES} bytes, not downloading")
             time.sleep(2)
-            hf_hub_download(REPO, name, repo_type="dataset", local_dir=OUT)
+            hf_hub_download(REPO, name, repo_type="dataset", revision=REVISION, local_dir=OUT)
         print(f"{name}  {path.stat().st_size} bytes")
     compare_agents()
 

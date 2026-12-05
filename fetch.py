@@ -8,6 +8,8 @@ from probe import fetch, API, VILLAGE, RAW
 AGENTS = Path(__file__).parent / "agents.csv"
 N_DATES = 10
 SEED = 42
+# the village keeps running, later days would move all ten picks
+END = "2026-12-01"
 
 
 def get(url, path, label):
@@ -20,6 +22,16 @@ def get(url, path, label):
 
 def spread(dates, n):
     return [dates[round(i * (len(dates) - 1) / (n - 1))] for i in range(n)]
+
+
+def main_dates(dates):
+    chosen = spread(sorted(d for d in dates if d <= END), N_DATES)
+    manifest = AGENTS.parent / "sample.csv"
+    if manifest.exists():
+        with manifest.open(newline="") as f:
+            logged = sorted({row["date"] for row in csv.DictReader(f)})
+        assert chosen == logged, ("dates differ from sample.csv", chosen, logged)
+    return chosen
 
 
 def sample(sessions, rng):
@@ -69,7 +81,7 @@ def report(days, picks):
 def main():
     print("estimate: 10 session lists + up to 203 turn fetches = 213 requests, 10-18 min", flush=True)
     dates = fetch(f"{API}/villages/{VILLAGE}/active-dates", RAW / "active-dates.json")["dates"]
-    chosen = spread(sorted(dates), N_DATES)
+    chosen = main_dates(dates)
     print("dates:", " ".join(chosen), flush=True)
     days = {d: fetch_sessions(d) for d in chosen}
     rng = random.Random(SEED)

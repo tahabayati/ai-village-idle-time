@@ -227,10 +227,16 @@ def pause_by_date(d):
     pause = late.action_type == "pause"
     print("\nlate pause time share")
     print("date        weighted  pooled  agent mean  agent median  agents  under 0.1h")
+    rows = []
     for label, g in [*late.groupby("date"), ("all late", late)]:
         e = estimates(g, pause)
+        rows.append({"date": label, "time_share_weighted": round(e["weighted"], 4),
+                     "time_share": round(e["pooled"], 4), "time_share_agent_mean": round(e["agent_mean"], 4),
+                     "time_share_agent_median": round(e["agent_median"], 4), "n_agents": e["n_agents"],
+                     "n_sessions": g.session.nunique(), "hours": round(g.duration.sum() / 3600, 2)})
         print(f"{label:10}  {e['weighted']:8.1%}  {e['pooled']:6.1%}  {e['agent_mean']:10.1%}  "
               f"{e['agent_median']:12.1%}  {e['n_agents']:6}  {thin_agents(g):10}")
+    pd.DataFrame(rows).to_csv(ROOT / "pause_by_date.csv", index=False)
 
 
 def inventory(df, estimate):

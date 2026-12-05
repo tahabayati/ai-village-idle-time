@@ -30,7 +30,7 @@ CHANGE_DATES = ["2026-10-20", "2026-11-05"]
 WAIT_RULES = ["sleep_first", "sleep_loop", "wait_action", "screenshot_run"]
 SHARES = ["pause", "substitute", "waiting"]
 LOOK_WORDS = {"cat", "ls", "grep", "head", "tail"}
-CHECK1 = ROOT / "data" / "substitute_check.md"
+MARKS = ROOT / "substitute_marks.csv"
 CHECK2 = ROOT / "data" / "substitute_check2.md"
 CHECK2_SEED = 43
 N_CHECK = 20
@@ -372,17 +372,17 @@ def no_loop(d, roster, rows, diffs):
     return new + alt_diffs
 
 
-def combined_precision(df, paths):
-    m = pd.concat([marks(p) for p in paths])
-    m = m[m.mark != ""]
+def combined_precision(df):
+    m = pd.read_csv(MARKS, keep_default_na=False)
+    m = m[m["mark"] != ""]
     flags = df.set_index("turn_id")
-    print(f"\nprecision under current rules, ok / marked: {', '.join(p.name for p in paths)} combined")
+    print("\nprecision under current rules, both checks combined, ok / marked")
     print("rule            drawn under rule  any match")
     for rule in [*WAIT_RULES, "any rule"]:
         columns = WAIT_RULES if rule == "any rule" else [rule]
         hit = m.turn_id.map(lambda t: any(flags.at[t, r] for r in columns))
-        drawn = hit if rule == "any rule" else hit & (m.drawn == rule)
-        cells = [f"{(m[x].mark == 'ok').sum()}/{x.sum()}" for x in (drawn, hit)]
+        drawn = hit if rule == "any rule" else hit & (m.drawn_rule == rule)
+        cells = [f"{(m[x]['mark'] == 'ok').sum()}/{x.sum()}" for x in (drawn, hit)]
         print(f"{rule:14}  {cells[0]:>16}  {cells[1]:>9}")
 
 
@@ -417,7 +417,7 @@ def write_checks(df):
     if CHECK2.exists():
         print(f"\nnot writing {CHECK2.name}, it exists")
         return
-    seen = set(marks(CHECK1).turn_id)
+    seen = set(marks(1).turn_id)
     fresh = df[~df.turn_id.isin(seen)]
     chosen = pick_checks(fresh, N_CHECK, random.Random(CHECK2_SEED))
     out = ["# substitute check 2\n"]
@@ -439,38 +439,25 @@ def write_checks(df):
     print(picked.value_counts().sort_index().unstack(fill_value=0).to_string())
 
 
-def marks(path):
-    rows = []
-    for part in re.split(r"(?m)^## \d+\. ", path.read_text())[1:]:
-        field = dict(re.findall(r"(?m)^- ([a-z ]+): (.*)$", part))
-        mark = re.search(r"(?m)^ok/not:[ \t]*(\w*)", part)[1].lower()
-        assert mark in ("ok", "not", ""), mark
-        rows.append({"turn_id": part.split()[0], "drawn": field["rule"],
-                     "matched": field["all rules matched"].split(", "), "mark": mark})
-    return pd.DataFrame(rows)
+def marks(check):
+    m = pd.read_csv(MARKS, keep_default_na=False)
+    assert set(m["mark"]) <= {"ok", "not", ""}, "unknown mark"
+    return m[m["check"] == check]
 
 
-def precision(df, path):
-    m = marks(path)
-    m = m[m.mark != ""]
-    if m.empty:
-        print(f"\n{path.name}: not marked yet")
-        return
+def precision(df, check):
+    m = marks(check)
+    m = m[m["mark"] != ""]
     flags = df.set_index("turn_id")
-    now = {t: [r for r in WAIT_RULES if flags.at[t, r]] for t in m.turn_id}
-    print(f"\nprecision on {path.name}, ok / marked entries")
-    print("rule            file: drawn  file: any match  current: drawn  current: any match")
-    rules = sorted({r for x in m.matched for r in x} | {r for x in now.values() for r in x})
-    for rule in [*rules, "any rule"]:
-        any_rule = rule == "any rule"
-        cells = []
-        for picked in [any_rule or m.drawn == rule,
-                       m.matched.map(lambda x: any_rule or rule in x),
-                       m.turn_id.map(lambda t: rule in now[t] or (any_rule and bool(now[t]))) & (any_rule | (m.drawn == rule)),
-                       m.turn_id.map(lambda t: rule in now[t] or (any_rule and bool(now[t])))]:
-            x = m if picked is True else m[picked]
-            cells.append(f"{(x.mark == 'ok').sum()}/{len(x)}")
-        print(f"{rule:14}  {cells[0]:>11}  {cells[1]:>15}  {cells[2]:>14}  {cells[3]:>18}")
+    now = m.turn_id.map(lambda t: {r for r in WAIT_RULES if flags.at[t, r]})
+    print(f"\nprecision, check {check}, ok / marked entries")
+    print("rule            as drawn  current: drawn  current: any match")
+    for rule in [*sorted(set(m.drawn_rule) | set().union(*now)), "any rule"]:
+        every = rule == "any rule"
+        drawn = (m.drawn_rule == rule) | every
+        hit = now.map(lambda x: bool(x) if every else rule in x)
+        cells = [f"{(m[x]['mark'] == 'ok').sum()}/{x.sum()}" for x in (drawn, drawn & hit, hit)]
+        print(f"{rule:14}  {cells[0]:>8}  {cells[1]:>14}  {cells[2]:>18}")
 
 
 def changed_goal(table, d, roster):
@@ -597,10 +584,10 @@ def main():
     rows += empty_talk(df, d, roster)
     rows += diffs
     rows += no_loop(d, roster, rows, diffs)
-    precision(df, CHECK1)
+    precision(df, 1)
     write_checks(df)
-    precision(df, CHECK2)
-    combined_precision(df, [CHECK1, CHECK2])
+    precision(df, 2)
+    combined_precision(df)
     pd.DataFrame(rows).to_csv(ROOT / "window_compare.csv", index=False, quoting=csv.QUOTE_MINIMAL)
     print(f"\nwrote window_compare.csv, {len(rows)} rows")
 

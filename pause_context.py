@@ -136,16 +136,39 @@ def entry(number, p, goal, assigned):
     return "\n".join(out)
 
 
-def write_files(chosen, goals, agent_goals):
+def write_review(chosen, goals, agent_goals):
     entries = []
     for number, p in enumerate(chosen, 1):
         assigned = assigned_goals(agent_goals, p["agent_id"], stamp(p["turn"]["createdAt"]))
         entries.append(entry(number, p, village_goal(goals, p["date"]), assigned))
-    REVIEW.write_text(f"# pause review\n\nlabels: {CHOICES}\n\n" + "\n".join(entries))
+    with REVIEW.open("x") as f:
+        f.write(f"# pause review\n\nlabels: {CHOICES}\n\n" + "\n".join(entries))
+
+
+def write_labels(chosen):
     with LABELS.open("x", newline="") as f:
         w = csv.writer(f)
         w.writerow(["turn_id", "label"])
         w.writerows([p["turn"]["id"], ""] for p in chosen)
+
+
+def write_files(chosen, goals, agent_goals):
+    ids = [p["turn"]["id"] for p in chosen]
+    same = None
+    if LABELS.exists():
+        same = ids == [r["turn_id"] for r in read_csv(LABELS.name)]
+        print(f"\nturn_ids in {LABELS.name} match this selection: {'yes' if same else 'NO'}")
+    # neither file is ever overwritten, and a new one is never paired with ids that differ
+    if REVIEW.exists():
+        print(f"kept {REVIEW.name}")
+    elif same is False:
+        print(f"not writing {REVIEW.name}")
+    else:
+        write_review(chosen, goals, agent_goals)
+        print(f"wrote {REVIEW.name}")
+        if same is None:
+            write_labels(chosen)
+            print(f"wrote {LABELS.name}")
 
 
 def date_shares(sample, goals):
@@ -195,16 +218,7 @@ def main():
     [expected] = saved[(saved.regime == "late") & (saved.action_type == "pause")]["count"]
     assert len(pool) == expected, (len(pool), expected)
     chosen = pick(pool, N, random.Random(SEED))
-    # either file may hold hand labels, and a fresh one must not be paired with an old one
-    found = [p.name for p in (REVIEW, LABELS) if p.exists()]
-    if not found:
-        write_files(chosen, goals, agent_goals)
-    else:
-        print(f"\nnot writing either file, found: {', '.join(found)}")
-    if LABELS.exists():
-        ids = [r["turn_id"] for r in read_csv(LABELS.name)]
-        same = ids == [p["turn"]["id"] for p in chosen]
-        print(f"turn_ids in {LABELS.name} match this selection: {'yes' if same else 'NO'}")
+    write_files(chosen, goals, agent_goals)
 
     c = pd.DataFrame(chosen)
     print(f"\npicked {len(c)} of {len(pool)} pauses, {c.session_id.nunique()} sessions, "
