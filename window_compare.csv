@@ -153,3 +153,9 @@ after,empty_talk_share,0.0023,43,34.87,0.0392,0.0526,0.0,43,,
 after_newgoal,empty_talk_share,0.0067,92,92.1,0.0212,0.0294,0.0,46,,
 during-before,roster:waiting_diff_during_minus_before,-0.6074,187,88.33,-0.3269,-0.2784,-0.0463,39,-0.488,-0.1594
 after-during,roster:waiting_diff_after_minus_during,0.4971,151,62.53,0.3053,0.2128,0.0,39,0.1248,0.4744
+before,roster:waiting_share_noloop,0.8109,75,59.15,0.4637,0.3907,0.1384,39,0.2757,0.6248
+during,roster:waiting_share_noloop,0.201,112,29.18,0.1366,0.1128,0.0,39,0.0607,0.2194
+after,roster:waiting_share_noloop,0.7016,39,33.35,0.4429,0.3259,0.0464,39,0.2564,0.6017
+after_newgoal,roster:waiting_share_noloop,0.9044,78,73.4,0.7701,0.6105,0.6737,39,,
+during-before,roster:waiting_diff_during_minus_before_noloop,-0.6099,187,88.33,-0.327,-0.2779,-0.024,39,-0.4905,-0.1587
+after-during,roster:waiting_diff_after_minus_during_noloop,0.5006,151,62.53,0.3063,0.213,0.0,39,0.1259,0.4749

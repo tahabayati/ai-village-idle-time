@@ -300,7 +300,7 @@ def resample(parts, rng, n=RESAMPLES):
     return pd.DataFrame(draws)
 
 
-def diff_row(g, a, b, x):
+def diff_row(g, a, b, x, suffix):
     # value stays time pooled, like every other row
     pooled, weighted, agents = {}, {}, {}
     for p in (a, b):
@@ -311,7 +311,7 @@ def diff_row(g, a, b, x):
     per_agent_diff = (agents[b] - agents[a]).dropna()
     both = g[g.period.isin([a, b])]
     low, high = x.quantile([0.025, 0.975])
-    return {"period": f"{b}-{a}", "metric": f"roster:waiting_diff_{b}_minus_{a}",
+    return {"period": f"{b}-{a}", "metric": f"roster:waiting_diff_{b}_minus_{a}{suffix}",
             "value": round(pooled[b] - pooled[a], 4), "n_sessions": both.session.nunique(),
             "hours": round(both.duration.sum() / 3600, 2),
             "value_weighted": round(weighted[b] - weighted[a], 4),
@@ -320,7 +320,7 @@ def diff_row(g, a, b, x):
             "ci_low_weighted": round(low, 4), "ci_high_weighted": round(high, 4)}
 
 
-def bootstrap(d, roster, rows):
+def bootstrap(d, roster, rows, suffix=""):
     g = d[d.agent_id.isin(roster) & d.period.isin(MAIN)]
     t = g.duration * g.weight
     parts = pd.DataFrame({"num": t.where(g.waiting, 0), "den": t}).groupby([g.agent_id, g.period]).sum().unstack()
@@ -330,7 +330,7 @@ def bootstrap(d, roster, rows):
     print(f"\nbootstrap over {len(parts)} agents, {RESAMPLES} resamples, session-weighted waiting share")
     diffs = []
     for a, b in [("before", "during"), ("during", "after")]:
-        diffs.append(diff_row(g, a, b, draws[b] - draws[a]))
+        diffs.append(diff_row(g, a, b, draws[b] - draws[a], suffix))
         assert abs(diffs[-1]["value_weighted"] - (point[b] - point[a])) < 1e-3
         print(f"{a} vs {b}")
         for label, value, x in [(a, point[a], draws[a]), (b, point[b], draws[b]),
@@ -340,10 +340,50 @@ def bootstrap(d, roster, rows):
     print(f"resamples with during lower than before: {(draws.during < draws.before).sum()} of {RESAMPLES}")
     print(f"resamples with during lower than after: {(draws.during < draws.after).sum()} of {RESAMPLES}")
     for r in rows:
-        if r["metric"] == "roster:waiting_share" and r["period"] in MAIN:
+        if r["metric"] == f"roster:waiting_share{suffix}" and r["period"] in MAIN:
             low, high = draws[r["period"]].quantile([0.025, 0.975])
             r |= {"ci_low_weighted": round(low, 4), "ci_high_weighted": round(high, 4)}
     return diffs
+
+
+def without_loop(d):
+    # only the rule goes, a turn another rule matches still counts
+    rest = [r for r in WAIT_RULES if r != "sleep_loop"]
+    substitute = d[rest].any(axis=1)
+    return d.assign(substitute=substitute, waiting=d.pause | substitute)
+
+
+def no_loop(d, roster, rows, diffs):
+    alt = without_loop(d)
+    g = alt[alt.agent_id.isin(roster)]
+    new = [row(p, "roster:waiting_share_noloop", g[g.period == p], g.waiting) for p in PERIODS]
+    print("\nsensitivity, sleep_loop excluded")
+    alt_diffs = bootstrap(alt, roster, new, "_noloop")
+    current = {(r["period"], r["metric"]): r for r in rows + diffs}
+    print("\nfixed roster, weighted waiting share, points: with sleep_loop | without")
+    for r in new + alt_diffs:
+        old = current[r["period"], r["metric"].removesuffix("_noloop")]
+        cells = []
+        for x in (old, r):
+            ci = ("" if "ci_low_weighted" not in x
+                  else f" [{x['ci_low_weighted'] * 100:.2f}, {x['ci_high_weighted'] * 100:.2f}]")
+            cells.append(f"{x['value_weighted'] * 100:.2f}{ci}")
+        print(f"{r['period']:14}  {cells[0]:>24}  |  {cells[1]:>24}")
+    return new + alt_diffs
+
+
+def combined_precision(df, paths):
+    m = pd.concat([marks(p) for p in paths])
+    m = m[m.mark != ""]
+    flags = df.set_index("turn_id")
+    print(f"\nprecision under current rules, ok / marked: {', '.join(p.name for p in paths)} combined")
+    print("rule            drawn under rule  any match")
+    for rule in [*WAIT_RULES, "any rule"]:
+        columns = WAIT_RULES if rule == "any rule" else [rule]
+        hit = m.turn_id.map(lambda t: any(flags.at[t, r] for r in columns))
+        drawn = hit if rule == "any rule" else hit & (m.drawn == rule)
+        cells = [f"{(m[x].mark == 'ok').sum()}/{x.sum()}" for x in (drawn, hit)]
+        print(f"{rule:14}  {cells[0]:>16}  {cells[1]:>9}")
 
 
 def pick_checks(df, n, rng):
@@ -515,6 +555,9 @@ def check():
     assert got.before.tolist() == [0.5] * 3 and got.during.tolist() == [0.0] * 3
     df = pd.DataFrame({r: [True] * 8 for r in WAIT_RULES} | {"period": PERIODS * 2})
     assert len(pick_checks(df, 20, random.Random(1))) == 8
+    flags = pd.DataFrame({r: [False] * 2 for r in WAIT_RULES} | {"pause": [False] * 2})
+    flags["sleep_loop"], flags["sleep_first"] = True, [True, False]
+    assert without_loop(flags).waiting.tolist() == [True, False]
     s = "screenshot"
     assert screenshot_runs([s, s, "talk", s, s, s]) == [False, False, False, True, True, True]
 
@@ -553,9 +596,11 @@ def main():
     # appended last so the earlier rows keep their order
     rows += empty_talk(df, d, roster)
     rows += diffs
+    rows += no_loop(d, roster, rows, diffs)
     precision(df, CHECK1)
     write_checks(df)
     precision(df, CHECK2)
+    combined_precision(df, [CHECK1, CHECK2])
     pd.DataFrame(rows).to_csv(ROOT / "window_compare.csv", index=False, quoting=csv.QUOTE_MINIMAL)
     print(f"\nwrote window_compare.csv, {len(rows)} rows")
 
