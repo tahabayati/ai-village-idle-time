@@ -154,16 +154,17 @@ def date_shares(sample, goals):
         df = inv.durations(df, inv.pause_check(df))
     df["date"] = df.session.map({s["session_id"]: s["date"] for s in sample})
     d = df[(df.regime == "late") & df.duration.notna()]
-    pause = d.duration.where(d.action_type == "pause", 0)
     saved = pd.read_csv(ROOT / "inventory.csv")
-    [expected] = saved[(saved.regime == "late") & (saved.action_type == "pause")].time_share
-    assert round(pause.sum() / d.duration.sum(), 4) == expected, "does not match inventory.csv"
-    print(f"\nlate pause time share by date (pooled {expected:.1%})")
-    print("date        share  hours  sessions  village goal")
+    [expected] = saved[(saved.regime == "late") & (saved.action_type == "pause")].itertuples()
+    total = inv.estimates(d, d.action_type == "pause")
+    assert round(total["pooled"], 4) == expected.time_share, "does not match inventory.csv"
+    assert round(total["weighted"], 4) == expected.time_share_weighted, "does not match inventory.csv"
+    print(f"\nlate pause time share by date (weighted {total['weighted']:.1%}, pooled {total['pooled']:.1%})")
+    print("date        weighted  pooled  hours  sessions  village goal")
     for date, g in d.groupby("date"):
-        share = pause[g.index].sum() / g.duration.sum()
-        print(f"{date}  {share:5.1%}  {g.duration.sum() / 3600:5.1f}  {g.session.nunique():8}  "
-              f"{village_goal(goals, date)}")
+        e = inv.estimates(g, g.action_type == "pause")
+        print(f"{date}  {e['weighted']:8.1%}  {e['pooled']:6.1%}  {g.duration.sum() / 3600:5.1f}  "
+              f"{g.session.nunique():8}  {village_goal(goals, date)}")
 
 
 def check():

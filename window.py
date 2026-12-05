@@ -301,6 +301,26 @@ def resample(parts, rng, n=RESAMPLES):
     return pd.DataFrame(draws)
 
 
+def diff_row(g, a, b, x):
+    # value stays time pooled, like every other row
+    pooled, weighted, agents = {}, {}, {}
+    for p in (a, b):
+        part = g[g.period == p]
+        pooled[p] = inv.estimates(part, part.waiting)["pooled"]
+        weighted[p] = inv.estimates(part, part.waiting)["weighted"]
+        agents[p] = inv.by_agent(part, part.waiting)
+    per_agent_diff = (agents[b] - agents[a]).dropna()
+    both = g[g.period.isin([a, b])]
+    low, high = x.quantile([0.025, 0.975])
+    return {"period": f"{b}-{a}", "metric": f"roster:waiting_diff_{b}_minus_{a}",
+            "value": round(pooled[b] - pooled[a], 4), "n_sessions": both.session.nunique(),
+            "hours": round(both.duration.sum() / 3600, 2),
+            "value_weighted": round(weighted[b] - weighted[a], 4),
+            "agent_mean": round(per_agent_diff.mean(), 4), "agent_median": round(per_agent_diff.median(), 4),
+            "n_agents": len(per_agent_diff),
+            "ci_low_weighted": round(low, 4), "ci_high_weighted": round(high, 4)}
+
+
 def bootstrap(d, roster, rows):
     g = d[d.agent_id.isin(roster) & d.period.isin(MAIN)]
     t = g.duration * g.weight
@@ -309,7 +329,10 @@ def bootstrap(d, roster, rows):
     point = {p: total["num", p] / total["den", p] for p in MAIN}
     draws = resample(parts.sort_index(), random.Random(SEED))
     print(f"\nbootstrap over {len(parts)} agents, {RESAMPLES} resamples, session-weighted waiting share")
+    diffs = []
     for a, b in [("before", "during"), ("during", "after")]:
+        diffs.append(diff_row(g, a, b, draws[b] - draws[a]))
+        assert abs(diffs[-1]["value_weighted"] - (point[b] - point[a])) < 1e-3
         print(f"{a} vs {b}")
         for label, value, x in [(a, point[a], draws[a]), (b, point[b], draws[b]),
                                 (f"{b} - {a}", point[b] - point[a], draws[b] - draws[a])]:
@@ -320,7 +343,8 @@ def bootstrap(d, roster, rows):
     for r in rows:
         if r["metric"] == "roster:waiting_share" and r["period"] in MAIN:
             low, high = draws[r["period"]].quantile([0.025, 0.975])
-            r |= {"ci_low": round(low, 4), "ci_high": round(high, 4)}
+            r |= {"ci_low_weighted": round(low, 4), "ci_high_weighted": round(high, 4)}
+    return diffs
 
 
 def pick_checks(df, n, rng):
@@ -481,9 +505,10 @@ def main():
     print(out.drop_duplicates("period")[["period", "n_sessions", "hours"]].to_string(index=False))
     roster, roster_rows = fixed_roster(table, d)
     rows += roster_rows
-    bootstrap(d, roster, rows)
+    diffs = bootstrap(d, roster, rows)
     # appended last so the earlier rows keep their order
     rows += empty_talk(df, d, roster)
+    rows += diffs
     write_checks(df)
     pd.DataFrame(rows).to_csv(ROOT / "window_compare.csv", index=False, quoting=csv.QUOTE_MINIMAL)
     print(f"\nwrote window_compare.csv, {len(rows)} rows")
